@@ -1,0 +1,79 @@
+############################################################
+# Proteomics LFQ → Differential Abundance (limma)
+# Outputs full DEG table to Excel
+# Assumes MaxQuant LFQ Excel named "RAW data.xlsx", sheet "Raw data"
+############################################################
+
+##### 1. Package setup ----------------------------------------------------------
+if (!requireNamespace("BiocManager", quietly = TRUE))
+  install.packages("BiocManager")
+
+cran_pkgs  <- c("readxl", "tidyverse", "openxlsx")
+bioc_pkgs  <- c("limma")
+
+for (p in cran_pkgs)
+  if (!require(p, character.only = TRUE)) install.packages(p)
+for (p in bioc_pkgs)
+  if (!require(p, character.only = TRUE)) BiocManager::install(p)
+
+library(readxl); library(dplyr); library(tidyr); library(limma); library(openxlsx)
+
+##### 2. Import & basic cleaning -----------------------------------------------
+message("Reading raw MaxQuant file …")
+raw <- read_excel("RAW data.xlsx", sheet = "Raw data")
+
+# drop contaminants / decoys if columns exist; otherwise skip
+for (qc in c("Reverse", "Potential contaminant", "Only identified by site")) {
+  if (qc %in% names(raw)) raw <- raw %>% filter(.data[[qc]] != "+")
+}
+
+# simplify LFQ column names
+raw <- raw %>%
+  rename_with(~ sub("^LFQ intensity ", "", .x), starts_with("LFQ intensity"))
+
+##### 3. Long format & zero→NA --------------------------------------------------
+long <- raw %>%
+  pivot_longer(-c(`Protein IDs`, `Gene names`),
+               names_to = "Sample", values_to = "Intensity") %>%
+  separate(Sample, into = c("Condition", "Rep"), sep = "-", remove = FALSE) %>%
+  mutate(Intensity = na_if(Intensity, 0))
+
+##### 4. Filter proteins: ≥2 non-NA per condition ------------------------------
+counts <- long %>%
+  group_by(`Protein IDs`) %>%
+  summarise(nCtrl = sum(Condition == "Control" & !is.na(Intensity)),
+            nAKI  = sum(Condition == "AKI"     & !is.na(Intensity)))
+keep <- counts %>% filter(nCtrl >= 2, nAKI >= 2) %>% pull(`Protein IDs`)
+long <- long %>% filter(`Protein IDs` %in% keep)
+
+##### 5. Log2 and wide matrix ---------------------------------------------------
+long <- long %>% mutate(Log2Int = log2(Intensity))
+wide <- long %>%
+  select(`Protein IDs`, Sample, Log2Int) %>%
+  pivot_wider(names_from = Sample, values_from = Log2Int)
+mat  <- as.matrix(wide[,-1])
+rownames(mat) <- wide$`Protein IDs`
+
+##### 6. Median normalisation ---------------------------------------------------
+meds <- apply(mat, 2, median, na.rm = TRUE)
+mat  <- sweep(mat, 2, meds)
+
+##### 7. Design matrix & limma --------------------------------------------------
+samples <- colnames(mat)
+group   <- factor(ifelse(grepl("^Control", samples), "Control", "AKI"),
+                  levels = c("Control", "AKI"))
+design  <- model.matrix(~ group)
+
+fit <- lmFit(mat, design)
+fit <- eBayes(fit)
+deg <- topTable(fit, coef = "groupAKI", number = Inf, adjust = "BH") %>%
+  rownames_to_column("Protein IDs") %>%
+  left_join(raw %>% select(`Protein IDs`, `Gene names`), by = "Protein IDs") %>%
+  relocate(`Protein IDs`, `Gene names`)
+
+##### 8. Write full table to Excel ---------------------------------------------
+wb <- createWorkbook()
+addWorksheet(wb, "All_proteins")
+writeData(wb, "All_proteins", deg)
+saveWorkbook(wb, "Proteomics_DEG_full.xlsx", overwrite = TRUE)
+message("✓ Wrote Proteomics_DEG_full.xlsx with ", nrow(deg), " proteins.")
